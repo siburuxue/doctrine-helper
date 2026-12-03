@@ -65,11 +65,11 @@ create table test
     id     int                                     not null,
     int_1  int                 default 1           not null comment 'int',
     int_2  smallint            default 2           null comment 'smallint',
-    int_3  int                 default 3           null comment 'tinyint',
+    int_3  tinyint                 default 3           null comment 'tinyint',
     int_4  mediumint           default 4           null comment 'mediumint',
     int_5  bigint                                  not null comment 'bigint'
         primary key,
-    int_6  double              default 6           null comment 'float',
+    int_6  float              default 6           null comment 'float',
     int_7  double              default 7           null comment 'double',
     int_8  decimal             default 8           null comment 'decimal',
     date_1 date                default (curdate()) null comment 'date',
@@ -79,11 +79,11 @@ create table test
     date_5 year                default (now())     null comment 'year',
     str_1  char                default 'a'         null comment 'char',
     str_2  varchar(255)        default 'b'         null comment 'varchar(255)',
-    str_3  varbinary(1)        default 0x63        null comment 'binary',
+    str_3  binary       default 0x63        null comment 'binary',
     str_4  varbinary(1)        default 0x64        null comment 'varbinary(1)',
     str_8  set ('a', 'b', 'c') default 'a,b'       null comment 'set',
     json_1 json                                    null comment 'json',
-    bool_1 int                 default 0           null comment 'bool',
+    bool_1 bool                 default 0           null comment 'bool',
     constraint I_int_2
         unique (int_2) comment '唯一索引'
 )
