@@ -64,10 +64,8 @@ EOF;
             if ($item['Non_unique'] == '0') {
                 $class = "ORM\UniqueConstraint";
             }
-            $columns = implode(', ', array_map(function ($v) {
-                return "'{$v}'";
-            }, $item['Column_name']));
-            $tmp = "#[{$class}(name: '{$key}', columns: [{$columns}])]";
+            $columns = implode(', ', array_map(fn ($v) => $this->export($v), $item['Column_name']));
+            $tmp = "#[{$class}(name: " . $this->export($key) . ", columns: [{$columns}])]";
             $indexes[] = $tmp;
         }
         return PHP_EOL . implode(PHP_EOL, $indexes);
@@ -153,6 +151,7 @@ EOF;
         $getSet = "";
         $sequenceMap = $this->getSequence();
         $primaryColumn = $this->getPrimaryKey();
+        $primaryCount = count($primaryColumn);
         $columnCommentMap = $this->getColumnComment();
         $primaryArray = array_filter($this->tableInfo, function ($v) use ($primaryColumn) {
             return in_array($v['column_name'], $primaryColumn);
@@ -162,6 +161,12 @@ EOF;
         });
         $this->tableInfo = [];
         array_push($this->tableInfo, ...$primaryArray, ...$othersArray);
+        // 视图没有主键，Doctrine 会直接拒绝加载，这里给第一列挂一个占位主键
+        $this->isView = $this->isViewTable();
+        $this->syntheticIdColumn = null;
+        if ($primaryCount === 0 && count($this->tableInfo) > 0 && $this->isView) {
+            $this->syntheticIdColumn = (string) $this->tableInfo[0]['column_name'];
+        }
         foreach ($this->tableInfo as $item) {
             $type = $item['data_type'];
             $columnName = $item['column_name'];
@@ -169,7 +174,7 @@ EOF;
                 $columnName = $this->upper($columnName);
             }
             $isNullable = $item['is_nullable'];
-            $columnDefault = $item['column_default'];
+            $columnDefault = $this->normalizeDefault($item['column_default']);
             $characterMaximumLength = $item['character_maximum_length'] ?? 255;
             $numericPrecision = $item['numeric_precision'] ?? 10;
             $numericScale = $item['numeric_scale'] ?? 0;
@@ -185,7 +190,7 @@ EOF;
                 $nullableType = "?";
             }
             if ($this->ucfirst === 'true') {
-                $ormColumnParam[] = "name: \"{$item['column_name']}\"";
+                $ormColumnParam[] = "name: " . $this->export($item['column_name']);
             }
             $varType = match ($type) {
                 "bigint", "decimal", "money", "numeric", "varchar", "character varying", "char", "character", "text", "uuid" => "string",
@@ -230,7 +235,7 @@ EOF;
                     $ormColumnParam[] = $nullable;
                 }
                 if (!empty($columnComment)) {
-                    $ormColumnOptionParam[] = "\"comment\" => \"{$columnComment}\"";
+                    $ormColumnOptionParam[] = "\"comment\" => " . $this->export($columnComment);
                 }
                 if (in_array($type, ['char', 'character'])) {
                     $ormColumnOptionParam[] = "\"fixed\" => true";
@@ -238,44 +243,47 @@ EOF;
                 if (!empty($ormColumnOptionParam)) {
                     $ormColumnParam[] = "options: [" . implode(', ', $ormColumnOptionParam) . "]";
                 }
+                $isSyntheticId = ($this->syntheticIdColumn !== null && $item['column_name'] === $this->syntheticIdColumn);
+                if ($isSyntheticId) {
+                    $properties .= $this->syntheticIdComment();
+                }
                 if (empty($ormColumnParam)) {
                     $properties .= "    #[ORM\Column]" . PHP_EOL;
                 } else {
                     $ormColumnParam = implode(', ', $ormColumnParam);
                     $properties .= "    #[ORM\Column({$ormColumnParam})]" . PHP_EOL;
                 }
-                if ($isPrimaryKey) {
+                if ($isPrimaryKey || $isSyntheticId) {
                     $properties .= "    #[ORM\Id]" . PHP_EOL;
-                    if ($isAutoIncrement) {
-                        $strategy = "strategy: \"IDENTITY\"";
-                    } else {
-                        $strategy = "strategy: \"NONE\"";
-                    }
-                    $properties .= "    #[ORM\GeneratedValue({$strategy})]" . PHP_EOL;
-                    if ($isAutoIncrement) {
-                        $sequenceName = $sequenceMap[$item['column_name']]['sequence_name'];
-                        $allocationSize = $sequenceMap[$item['column_name']]['increment_by'];
-                        $initialValue = $sequenceMap[$item['column_name']]['start_value'];
-                        $properties .= "    #[ORM\SequenceGenerator(sequenceName: \"{$sequenceName}\", allocationSize: {$allocationSize}, initialValue: {$initialValue})]" . PHP_EOL;
+                    // 复合主键不能带自动生成策略，只能由业务赋值
+                    if ($primaryCount === 1) {
+                        if ($isAutoIncrement) {
+                            $strategy = "strategy: \"IDENTITY\"";
+                        } else {
+                            $strategy = "strategy: \"NONE\"";
+                        }
+                        $properties .= "    #[ORM\GeneratedValue({$strategy})]" . PHP_EOL;
+                        if ($isAutoIncrement) {
+                            $sequenceName = $sequenceMap[$item['column_name']]['sequence_name'];
+                            $allocationSize = $sequenceMap[$item['column_name']]['increment_by'];
+                            $initialValue = $sequenceMap[$item['column_name']]['start_value'];
+                            $properties .= "    #[ORM\SequenceGenerator(sequenceName: " . $this->export($sequenceName) . ", allocationSize: {$allocationSize}, initialValue: {$initialValue})]" . PHP_EOL;
+                        }
                     }
                 }
                 if (in_array($type, ['bytea'])) {
                     if (isset($columnDefault)) {
-                        $properties .= "    private \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
+                        $properties .= "    private \${$columnName} = " . $this->export((string) $columnDefault) . ";" . PHP_EOL . PHP_EOL;
                     } else {
                         $properties .= "    private \${$columnName} = null;" . PHP_EOL . PHP_EOL;
                     }
                 } else {
                     if (in_array($type, ['bigint', 'decimal', "money", 'numeric', 'char', 'varchar', "character varying", "character", 'uuid'])) {
                         if (isset($columnDefault)) {
-                            if(in_array($type, ['bigint', 'decimal', 'numeric'])){
-                                if (!is_numeric($columnDefault)){
-                                    $columnDefault = 'null';
-                                }else{
-                                    $columnDefault = "\"{$columnDefault}\"";
-                                }
-                            }else{
-                                $columnDefault = "\"{$columnDefault}\"";
+                            if (in_array($type, ['bigint', 'decimal', 'numeric']) && !is_numeric($columnDefault)) {
+                                $columnDefault = 'null';
+                            } else {
+                                $columnDefault = $this->export((string) $columnDefault);
                             }
                             $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
                         } else {
@@ -285,11 +293,10 @@ EOF;
                         if (isset($columnDefault)) {
                             if (in_array($type, ['date', 'time without time zone', 'time with time zone', 'timestamp without time zone', 'timestamp with time zone', 'interval', 'text'])) {
                                 $columnDefault = 'null';
-                            }
-                            if(in_array($type, ["smallint", "integer", "double precision", "real", "float"])){
-                                if(!is_numeric($columnDefault)){
-                                    $columnDefault = 'null';
-                                }
+                            } elseif (in_array($type, ["smallint", "integer", "double precision", "real", "float"])) {
+                                $columnDefault = is_numeric($columnDefault) ? $this->export($columnDefault + 0) : 'null';
+                            } else {
+                                $columnDefault = $this->export((string) $columnDefault);
                             }
                             $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
                         } else {
