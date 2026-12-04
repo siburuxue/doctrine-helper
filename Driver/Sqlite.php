@@ -87,7 +87,7 @@ EOF;
             $isAutoIncrement = $this->isAutoIncrement($createSQL, $item['name']);
             $nullable = "";
             $nullableType = "";
-            if ($isNullable === "YES") {
+            if ($isNullable == "0") {
                 $nullable = "nullable: true";
                 $nullableType = "?";
             }

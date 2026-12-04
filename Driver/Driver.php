@@ -208,10 +208,8 @@ class {$entityName}
 }
 
 EOF;
-        if (file_exists($filePath)) {
-            unlink($filePath);
-        }
-        file_put_contents($filePath, $content);
+        file_put_contents($filePath.".tmp", $content);
+        rename($filePath.".tmp", $filePath);
     }
 
     public function upperName(string $name): string

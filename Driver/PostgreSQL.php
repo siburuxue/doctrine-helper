@@ -14,7 +14,7 @@ class PostgreSQL extends Driver
 
     public function getTableInfo(string $tableName = ""): array
     {
-        $sql = "SELECT * FROM information_schema.columns WHERE table_name = '{$tableName}'";
+        $sql = "SELECT * FROM information_schema.columns WHERE table_name = '{$tableName}' and table_schema = '{$this->schemaName}'";
         return $this->connection->fetchAllAssociative($sql);
     }
 
@@ -121,7 +121,7 @@ from pg_class s
          join pg_sequences on s.relname = pg_sequences.sequencename
 where s.relkind = 'S'
   and d.deptype in ('a', 'n')
-  and ts.nspname = 'public'
+  and ts.nspname = '{$this->schemaName}'
   and tbl.relname = '{$this->tableName}'
 EOF;
         $rs = $this->connection->fetchAllAssociative($sql);
@@ -170,7 +170,7 @@ EOF;
             }
             $isNullable = $item['is_nullable'];
             $columnDefault = $item['column_default'];
-            $characterMaximumLength = $item['character_maximum_length'];
+            $characterMaximumLength = $item['character_maximum_length'] ?? 255;
             $numericPrecision = $item['numeric_precision'] ?? 10;
             $numericScale = $item['numeric_scale'] ?? 0;
             $columnComment = $columnCommentMap[$item['column_name']] ?? "";
