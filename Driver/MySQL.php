@@ -18,6 +18,14 @@ class MySQL extends Driver
         return $this->connection->fetchAllAssociative($sql);
     }
 
+    public function isViewTable(string $tableName = ''): bool
+    {
+        $name = $tableName !== '' ? $tableName : $this->tableName;
+        $sql = "select 1 from information_schema.views where table_schema = '{$this->database}' and table_name = '{$name}'";
+
+        return (bool) $this->connection->fetchOne($sql);
+    }
+
     public function makeIndexes(): string
     {
         $sql = "show index from `{$this->tableName}` from {$this->database} where key_name <> 'PRIMARY'";
@@ -42,13 +50,82 @@ class MySQL extends Driver
             if ($item['Non_unique'] == '0') {
                 $class = "ORM\UniqueConstraint";
             }
-            $columns = implode(', ', array_map(function ($v) {
-                return "'{$v}'";
-            }, $item['Column_name']));
-            $tmp = "#[{$class}(name: '{$key}', columns: [{$columns}])]";
+            $columns = implode(', ', array_map(fn ($v) => $this->export($v), $item['Column_name']));
+            $tmp = "#[{$class}(name: " . $this->export($key) . ", columns: [{$columns}])]";
             $indexes[] = $tmp;
         }
         return PHP_EOL . implode(PHP_EOL, $indexes);
+    }
+
+    /**
+     * Doctrine 没有对应类型的那些，用 columnDefinition 原样保留数据库里的定义。
+     */
+    private const LOSSLESS_TYPES = ['year', 'tinyint', 'mediumint', 'float', 'binary', 'bit', 'enum', 'set'];
+
+    private function needColumnDefinition(string $type, string $columnType): bool
+    {
+        return in_array($type, self::LOSSLESS_TYPES, true)
+            || preg_match('/\b(unsigned|zerofill)\b/i', $columnType) === 1;
+    }
+
+    /**
+     * 拼出完整的列定义：columnDefinition 会整体覆盖 Doctrine 的声明，
+     * 所以 NOT NULL、DEFAULT、COMMENT、AUTO_INCREMENT 都得自己带上。
+     */
+    private function makeColumnDefinition(array $item): string
+    {
+        $definition = $item['COLUMN_TYPE'];
+        $definition .= $item['IS_NULLABLE'] === 'YES' ? ' NULL' : ' NOT NULL';
+
+        if ($item['COLUMN_DEFAULT'] !== null) {
+            $definition .= ' DEFAULT ' . $this->quoteDefault((string) $item['DATA_TYPE'], (string) $item['COLUMN_DEFAULT']);
+        } elseif ($item['IS_NULLABLE'] === 'YES') {
+            $definition .= ' DEFAULT NULL';
+        }
+
+        if (str_contains((string) $item['EXTRA'], 'auto_increment')) {
+            $definition .= ' AUTO_INCREMENT';
+        }
+
+        if ((string) $item['COLUMN_COMMENT'] !== '') {
+            $definition .= ' COMMENT ' . $this->quoteString((string) $item['COLUMN_COMMENT']);
+        }
+
+        return $definition;
+    }
+
+    private function quoteDefault(string $type, string $default): string
+    {
+        // 二进制列的默认值是 0xNN 字面量，加引号就变成字符串了
+        if (preg_match('/^0x[0-9a-f]+$/i', $default) === 1) {
+            return $default;
+        }
+
+        if (in_array($type, ['int', 'tinyint', 'smallint', 'mediumint', 'bigint', 'decimal', 'float', 'double', 'bit', 'year'], true)
+            && is_numeric($default)) {
+            return $default;
+        }
+
+        // CURRENT_TIMESTAMP 这类是关键字，加括号反而不合法
+        if (preg_match('/^CURRENT_(TIMESTAMP|DATE|TIME)(\(\d+\))?$/i', $default) === 1) {
+            return $default;
+        }
+
+        if (preg_match('/^\(.*\)$/s', $default) === 1) {
+            return $default;
+        }
+
+        // now() 这类函数默认值，CHANGE COLUMN 里必须带括号
+        if (preg_match('/^[A-Za-z_]+\(.*\)$/s', $default) === 1) {
+            return '(' . $default . ')';
+        }
+
+        return $this->quoteString($default);
+    }
+
+    private function quoteString(string $value): string
+    {
+        return "'" . str_replace("'", "''", $value) . "'";
     }
 
     public function makeProperties(): array
@@ -58,11 +135,18 @@ class MySQL extends Driver
         $primaryArray = array_filter($this->tableInfo, function ($v) {
             return $v['COLUMN_KEY'] === 'PRI';
         });
+        $primaryCount = count($primaryArray);
         $othersArray = array_filter($this->tableInfo, function ($v) {
             return $v['COLUMN_KEY'] !== 'PRI';
         });
         $this->tableInfo = [];
         array_push($this->tableInfo, ...$primaryArray, ...$othersArray);
+        // 视图没有主键，Doctrine 会直接拒绝加载，这里给第一列挂一个占位主键
+        $this->isView = $this->isViewTable();
+        $this->syntheticIdColumn = null;
+        if ($primaryCount === 0 && count($this->tableInfo) > 0 && $this->isView) {
+            $this->syntheticIdColumn = (string) $this->tableInfo[0]['COLUMN_NAME'];
+        }
         foreach ($this->tableInfo as $item) {
             $type = $item['DATA_TYPE'];
             $columnName = $item['COLUMN_NAME'];
@@ -89,15 +173,15 @@ class MySQL extends Driver
             }
             $varType = match ($type) {
                 "bigint", "decimal", "varchar", "char", "text", "mediumtext", "longtext", "enum" => "string",
-                "smallint", "tinyint", "mediumint" => "int",
+                "smallint", "tinyint", "mediumint", "year" => "int",
                 "double" => "float",
                 "set", "json" => "array",
-                "date", "time", "datetime", "timestamp", "year" => "\DateTimeInterface",
+                "date", "time", "datetime", "timestamp" => "\DateTimeInterface",
                 default => $type,
             };
             $ormColumnParam = [];
             if ($this->ucfirst === 'true') {
-                $ormColumnParam[] = "name: \"{$item['COLUMN_NAME']}\"";
+                $ormColumnParam[] = "name: " . $this->export($item['COLUMN_NAME']);
             }
             $ormColumnOptionParam = [];
             if (in_array($type, ["int", "smallint", "tinyint", "mediumint", "bigint", "float", "double", "decimal", "char",
@@ -126,7 +210,7 @@ class MySQL extends Driver
                     $ormColumnParam[] = "type: Types::DATE_MUTABLE";
                 } else if ($type === 'time') {
                     $ormColumnParam[] = "type: Types::TIME_MUTABLE";
-                } else if (in_array($type, ['datetime', 'timestamp', 'year'])) {
+                } else if (in_array($type, ['datetime', 'timestamp'])) {
                     $ormColumnParam[] = "type: Types::DATETIME_MUTABLE";
                 }
                 if (in_array($type, ['char', 'varchar', 'binary', 'varbinary'])) {
@@ -136,26 +220,33 @@ class MySQL extends Driver
                     $ormColumnParam[] = $nullable;
                 }
                 if (!empty($columnComment)) {
-                    $ormColumnOptionParam[] = "\"comment\" => \"{$columnComment}\"";
+                    $ormColumnOptionParam[] = "\"comment\" => " . $this->export($columnComment);
                 }
                 if ($type === "char") {
                     $ormColumnOptionParam[] = "\"fixed\" => true";
                 }
-                if (in_array($type, ["int", "smallint", "tinyint", "mediumint", "bigint", "float", "double", "decimal"])) {
+                if (in_array($type, ["int", "smallint", "tinyint", "mediumint", "bigint", "float", "double", "decimal", "year"])) {
                     if (isset($columnDefault)) {
-                        $ormColumnOptionParam[] = "\"default\" => $columnDefault";
+                        $ormColumnOptionParam[] = "\"default\" => " . (is_numeric($columnDefault) ? $columnDefault : $this->export((string) $columnDefault));
                     }
                 } else if (in_array($type, ["set", "char", "varchar", 'binary', 'varbinary'])) {
                     if (isset($columnDefault)) {
-                        $ormColumnOptionParam[] = "\"default\" => '" . str_replace("'", "\'", $columnDefault) . "'";
+                        $ormColumnOptionParam[] = "\"default\" => " . $this->export((string) $columnDefault);
                     }
-                } else if (in_array($type, ["date", "time", "datetime", "timestamp", "year"])) {
+                } else if (in_array($type, ["date", "time", "datetime", "timestamp"])) {
                     if (isset($columnDefault)) {
-                        $ormColumnOptionParam[] = "\"default\" => '$columnDefault'";
+                        $ormColumnOptionParam[] = "\"default\" => " . $this->export((string) $columnDefault);
                     }
                 }
                 if (!empty($ormColumnOptionParam)) {
                     $ormColumnParam[] = "options: [" . implode(', ', $ormColumnOptionParam) . "]";
+                }
+                if ($this->needColumnDefinition($type, (string) $item['COLUMN_TYPE'])) {
+                    $ormColumnParam[] = "columnDefinition: " . $this->export($this->makeColumnDefinition($item));
+                }
+                $isSyntheticId = ($this->syntheticIdColumn !== null && $item['COLUMN_NAME'] === $this->syntheticIdColumn);
+                if ($isSyntheticId) {
+                    $properties .= $this->syntheticIdComment();
                 }
                 if (empty($ormColumnParam)) {
                     $properties .= "    #[ORM\Column]" . PHP_EOL;
@@ -163,31 +254,33 @@ class MySQL extends Driver
                     $ormColumnParam = implode(', ', $ormColumnParam);
                     $properties .= "    #[ORM\Column({$ormColumnParam})]" . PHP_EOL;
                 }
-                if ($isPrimaryKey) {
+                if ($isPrimaryKey || $isSyntheticId) {
                     $properties .= "    #[ORM\Id]" . PHP_EOL;
-                    if ($isAutoIncrement) {
-                        $strategy = "strategy: \"IDENTITY\"";
-                    } else {
-                        $strategy = "strategy: \"NONE\"";
+                    // 复合主键不能带自动生成策略，只能由业务赋值
+                    if ($primaryCount === 1) {
+                        if ($isAutoIncrement) {
+                            $strategy = "strategy: \"IDENTITY\"";
+                        } else {
+                            $strategy = "strategy: \"NONE\"";
+                        }
+                        $properties .= "    #[ORM\GeneratedValue({$strategy})]" . PHP_EOL;
                     }
-                    $properties .= "    #[ORM\GeneratedValue({$strategy})]" . PHP_EOL;
                 }
                 if (in_array($type, ['binary', 'varbinary', 'blob', 'mediumblob', 'longblob'])) {
                     if (isset($columnDefault)) {
-                        $properties .= "    private \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
+                        $properties .= "    private \${$columnName} = " . (preg_match('/^0x[0-9a-f]+$/i', (string) $columnDefault) ? $columnDefault : $this->export((string) $columnDefault)) . ";" . PHP_EOL . PHP_EOL;
                     } else {
                         $properties .= "    private \${$columnName} = null;" . PHP_EOL . PHP_EOL;
                     }
                 } else if (in_array($type, ['bigint', 'decimal', 'char', 'varchar', 'enum'])) {
                     if (isset($columnDefault)) {
-                        $columnDefault = "'" . str_replace("'", "\'", $columnDefault) . "'";
-                        $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
+                        $properties .= "    private ?{$varType} \${$columnName} = " . $this->export((string) $columnDefault) . ";" . PHP_EOL . PHP_EOL;
                     } else {
                         $properties .= "    private ?{$varType} \${$columnName} = null;" . PHP_EOL . PHP_EOL;
                     }
                 } else if ($type == 'set') {
                     if (isset($columnDefault)) {
-                        $columnDefault = json_encode(explode(",", $columnDefault));
+                        $columnDefault = '[' . implode(', ', array_map(fn ($v) => $this->export($v), explode(",", $columnDefault))) . ']';
                         $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
                     } else {
                         $properties .= "    private ?{$varType} \${$columnName} = null;" . PHP_EOL . PHP_EOL;
@@ -196,6 +289,12 @@ class MySQL extends Driver
                     if (isset($columnDefault)) {
                         if (in_array($type, ['date', 'time', 'datetime', 'timestamp', 'year', 'text', 'mediumtext', 'longtext'])) {
                             $columnDefault = 'null';
+                        } elseif ($type === 'json') {
+                            $columnDefault = '[]';
+                        } elseif (is_numeric($columnDefault)) {
+                            $columnDefault = $this->export($columnDefault + 0);
+                        } else {
+                            $columnDefault = $this->export((string) $columnDefault);
                         }
                         $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
                     } else {
