@@ -56,10 +56,11 @@ EOF;
     {
         $sql = <<<EOF
 
-SELECT  B.name AS COLUMN_NAME, C.value AS COLUMN_COMMENT
+SELECT  B.name AS COLUMN_NAME, CAST(C.value AS nvarchar(4000)) AS COLUMN_COMMENT
 FROM sys.tables A
 INNER JOIN sys.columns B ON B.object_id = A.object_id
 LEFT JOIN sys.extended_properties C ON C.major_id = B.object_id AND C.minor_id = B.column_id
+     AND C.class = 1 AND C.name = 'MS_Description'
 WHERE A.name = '{$this->tableName}';
 EOF;
         $rs = $this->connection->fetchAllAssociative($sql);
@@ -103,7 +104,7 @@ EOF;
         $indexes = [];
         $indexArray = [];
         foreach ($rs as $r) {
-            if (isset($indexArray[$r['ColumnName']])) {
+            if (isset($indexArray[$r['IndexName']])) {
                 $indexArray[$r['IndexName']]['Column_name'][] = $r['ColumnName'];
             } else {
                 $indexArray[$r['IndexName']] = [
@@ -117,13 +118,38 @@ EOF;
             if ($item['Non_unique'] == '1') {
                 $class = "ORM\UniqueConstraint";
             }
-            $columns = implode(', ', array_map(function ($v) {
-                return "'{$v}'";
-            }, $item['Column_name']));
-            $tmp = "#[{$class}(name: '{$key}', columns: [{$columns}])]";
+            $columns = implode(', ', array_map(fn ($v) => $this->export($v), $item['Column_name']));
+            $tmp = "#[{$class}(name: " . $this->export($key) . ", columns: [{$columns}])]";
             $indexes[] = $tmp;
         }
         return PHP_EOL . implode(PHP_EOL, $indexes);
+    }
+
+    /**
+     * SQL Server 的默认值形如 ('abc')、((1))、N'abc'、getdate()，
+     * 剥掉外层括号和字符串引号，还原成裸值。
+     */
+    private function cleanDefault(mixed $value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        $value = trim((string) $value);
+
+        while (preg_match('/^\((.+)\)$/s', $value, $match) === 1) {
+            $value = trim($match[1]);
+        }
+
+        if (preg_match("/^N'(.*)'$/s", $value, $match) === 1) {
+            return str_replace("''", "'", $match[1]);
+        }
+
+        if (preg_match("/^'(.*)'$/s", $value, $match) === 1) {
+            return str_replace("''", "'", $match[1]);
+        }
+
+        return $value;
     }
 
     public function makeProperties(): array
@@ -131,6 +157,7 @@ EOF;
         $properties = "";
         $getSet = "";
         $primaryKeyMap = $this->getPrimaryKeys();
+        $primaryCount = count($primaryKeyMap);
         $columnCommentMap = $this->getColumnComment();
         $primaryArray = array_filter($this->tableInfo,function($v) use ($primaryKeyMap){
             return isset($primaryKeyMap[$v['COLUMN_NAME']]);
@@ -140,6 +167,12 @@ EOF;
         });
         $this->tableInfo = [];
         array_push($this->tableInfo, ...$primaryArray, ...$othersArray);
+        // 视图没有主键，Doctrine 会直接拒绝加载，这里给第一列挂一个占位主键
+        $this->isView = $this->isViewTable();
+        $this->syntheticIdColumn = null;
+        if ($primaryCount === 0 && count($this->tableInfo) > 0 && $this->isView) {
+            $this->syntheticIdColumn = (string) $this->tableInfo[0]['COLUMN_NAME'];
+        }
         foreach ($this->tableInfo as $item) {
             $type = $item['DATA_TYPE'];
             $columnName = $item['COLUMN_NAME'];
@@ -147,7 +180,7 @@ EOF;
                 $columnName = $this->upper($columnName);
             }
             $isNullable = $item['IS_NULLABLE'];
-            $columnDefault = str_replace(['(', ')', '\'', '"'], '', $item['COLUMN_DEFAULT']);
+            $columnDefault = $this->cleanDefault($item['COLUMN_DEFAULT']);
             $characterMaximumLength = $item['CHARACTER_MAXIMUM_LENGTH'];
             $numericPrecision = $item['NUMERIC_PRECISION'];
             $numericScale = $item['NUMERIC_SCALE'];
@@ -166,7 +199,9 @@ EOF;
             }
             $varType = match ($type) {
                 "bigint", "decimal", "numeric", "varchar", "char", 'nchar', 'nvarchar', 'uniqueidentifier' => "string",
-                "int", "smallint", "smallmoney", "tinyint", "money" => "int",
+                // money/smallmoney 是定点小数（4 位），按 int 处理会把小数部分截掉
+                "money", "smallmoney" => "string",
+                "int", "smallint", "tinyint" => "int",
                 "float", 'real' => "float",
                 "bit" => "bool",
                 "date", "time", "datetime", "datetime2", "smalldatetime", "datetimeoffset" => "\DateTimeInterface",
@@ -174,7 +209,7 @@ EOF;
             };
             $ormColumnParam = [];
             if ($this->ucfirst === 'true') {
-                $ormColumnParam[] = "name: \"{$item['COLUMN_NAME']}\"";
+                $ormColumnParam[] = "name: " . $this->export($item['COLUMN_NAME']);
             }
             $ormColumnOptionParam = [];
             if(in_array($type, ["int", "smallint", "tinyint", "bigint", "smallmoney", "money", "float", "real", "numeric", "decimal", "char", "bit",
@@ -187,6 +222,11 @@ EOF;
                     $ormColumnParam[] = "type: Types::DECIMAL";
                     $ormColumnParam[] = "precision: $numericPrecision";
                     $ormColumnParam[] = "scale: $numericScale";
+                } else if (in_array($type, ['money', 'smallmoney'])) {
+                    // money 等价 decimal(19,4)，smallmoney 等价 decimal(10,4)
+                    $ormColumnParam[] = "type: Types::DECIMAL";
+                    $ormColumnParam[] = "precision: " . ($type === 'money' ? 19 : 10);
+                    $ormColumnParam[] = "scale: 4";
                 } else if (in_array($type, ['binary', 'varbinary'])) {
                     $ormColumnParam[] = "type: Types::BINARY";
                 }else if($type === 'uniqueidentifier'){
@@ -195,7 +235,10 @@ EOF;
                     $ormColumnParam[] = "type: Types::DATE_MUTABLE";
                 }else if($type === 'time'){
                     $ormColumnParam[] = "type: Types::TIME_MUTABLE";
-                }else if (in_array($type, ['datetime', 'datetime2', 'datetimeoffset', 'smalldatetime'])) {
+                }else if ($type === 'datetimeoffset') {
+                    // datetimeoffset 带时区偏移，用 DATETIME_MUTABLE 会丢掉它
+                    $ormColumnParam[] = "type: Types::DATETIMETZ_MUTABLE";
+                }else if (in_array($type, ['datetime', 'datetime2', 'smalldatetime'])) {
                     $ormColumnParam[] = "type: Types::DATETIME_MUTABLE";
                 }
                 if (in_array($type, ['char', 'varchar', 'nchar', 'nvarchar'])) {
@@ -205,7 +248,7 @@ EOF;
                     $ormColumnParam[] = $nullable;
                 }
                 if (!empty($columnComment)) {
-                    $ormColumnOptionParam[] = "\"comment\" => \"{$columnComment}\"";
+                    $ormColumnOptionParam[] = "\"comment\" => " . $this->export($columnComment);
                 }
                 if (in_array($type, ["char", "nchar"])) {
                     $ormColumnOptionParam[] = "\"fixed\" => true";
@@ -213,41 +256,50 @@ EOF;
                 if (!empty($ormColumnOptionParam)) {
                     $ormColumnParam[] = "options: [" . implode(', ', $ormColumnOptionParam) . "]";
                 }
+                $isSyntheticId = ($this->syntheticIdColumn !== null && $item['COLUMN_NAME'] === $this->syntheticIdColumn);
+                if ($isSyntheticId) {
+                    $properties .= $this->syntheticIdComment();
+                }
                 if (empty($ormColumnParam)) {
                     $properties .= "    #[ORM\Column]" . PHP_EOL;
                 } else {
                     $ormColumnParam = implode(', ', $ormColumnParam);
                     $properties .= "    #[ORM\Column({$ormColumnParam})]" . PHP_EOL;
                 }
-                if ($isPrimaryKey) {
-                    $properties .= "    #[ORM\Id]" . PHP_EOL;
-                    if ($isAutoIncrement) {
-                        $strategy = "strategy: \"IDENTITY\"";
-                    } else {
-                        $strategy = "strategy: \"NONE\"";
+                if ($isPrimaryKey || $isSyntheticId) {
+                    $properties .= "    #[ORM\\Id]" . PHP_EOL;
+                    // 复合主键不能带自动生成策略，只能由业务赋值
+                    if ($primaryCount === 1) {
+                        if ($isAutoIncrement) {
+                            $strategy = "strategy: \"IDENTITY\"";
+                        } else {
+                            $strategy = "strategy: \"NONE\"";
+                        }
+                        $properties .= "    #[ORM\\GeneratedValue({$strategy})]" . PHP_EOL;
                     }
-                    $properties .= "    #[ORM\GeneratedValue({$strategy})]" . PHP_EOL;
                 }
                 if (in_array($type, ['binary', 'varbinary'])) {
-                    if (!empty($columnDefault)) {
-                        $properties .= "    private \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
+                    if ($columnDefault !== null && $columnDefault !== '') {
+                        $properties .= "    private \${$columnName} = " . (preg_match('/^0x[0-9a-f]+$/i', $columnDefault) ? $columnDefault : $this->export($columnDefault)) . ";" . PHP_EOL . PHP_EOL;
                     } else {
                         $properties .= "    private \${$columnName} = null;" . PHP_EOL . PHP_EOL;
                     }
                 } else {
                     if (in_array($type, ['bigint', 'decimal', 'numeric', 'char', 'varchar', 'nchar', 'nvarchar', "uniqueidentifier"])) {
-                        if (!empty($columnDefault)) {
-                            $columnDefault = "'{$columnDefault}'";
-                            $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
+                        if ($columnDefault !== null && $columnDefault !== '') {
+                            $properties .= "    private ?{$varType} \${$columnName} = " . $this->export($columnDefault) . ";" . PHP_EOL . PHP_EOL;
                         } else {
                             $properties .= "    private ?{$varType} \${$columnName} = null;" . PHP_EOL . PHP_EOL;
                         }
                     } else {
-                        if (!empty($columnDefault)) {
+                        if ($columnDefault !== null && $columnDefault !== '') {
                             if (in_array($type, ['date', 'time', 'datetime', 'datetime2', 'datetimeoffset', 'smalldatetime'])) {
                                 $columnDefault = 'null';
-                            }else if($type === 'bit'){
-                                $columnDefault = ($columnDefault != "0" ? "true" : "false");
+                            } elseif ($type === 'bit') {
+                                $columnDefault = ($columnDefault !== "0" ? "true" : "false");
+                            } elseif (!is_numeric($columnDefault)) {
+                                // 函数默认值（如 GETDATE()）没法写进属性初始化
+                                $columnDefault = 'null';
                             }
                             $properties .= "    private ?{$varType} \${$columnName} = {$columnDefault};" . PHP_EOL . PHP_EOL;
                         } else {
