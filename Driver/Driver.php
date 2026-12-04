@@ -12,6 +12,12 @@ abstract class Driver
     public string $schemaStr = "";
     public string $schemaName = "";
 
+    /** 当前表是否为视图 */
+    protected bool $isView = false;
+
+    /** 视图没有主键时，被挂上占位 #[ORM\Id] 的列名 */
+    protected ?string $syntheticIdColumn = null;
+
     public function __construct(
         public string $namespace,
         public string $type,
@@ -30,13 +36,10 @@ abstract class Driver
         if (empty($type)) {
             $this->type = "attribute";
         }
-        if(!empty($this->schema)){
-            $this->schemaStr = ", schema: '{$this->schema}'";
-        }
-        if(!empty($this->schema)){
-            $this->schemaStr = ", schema: '{$this->schema}'";
+        if (!empty($this->schema)) {
+            $this->schemaStr = ", schema: " . $this->export($this->schema);
             $this->schemaName = $this->schema;
-        }else{
+        } else {
             $this->schemaName = 'public';
         }
     }
@@ -46,6 +49,30 @@ abstract class Driver
     abstract public function getTableInfo();
 
     abstract public function makeIndexes();
+
+    /**
+     * 判断当前表是否为视图。视图没有主键，Doctrine 拒绝加载，
+     * 需要给一列挂占位主键才能通过。
+     *
+     * 只有表列表里会带出视图的驱动需要覆盖：MySQL 的 SHOW TABLES 包含视图，
+     * 其余驱动的表列表只查实体表，视图走不到实体生成。
+     */
+    public function isViewTable(string $tableName = ''): bool
+    {
+        return false;
+    }
+
+    /**
+     * 占位列上 #[ORM\Id] 的说明注释，写进生成的实体源码。
+     */
+    protected function syntheticIdComment(): string
+    {
+        return "    /**" . PHP_EOL
+            . "     * 当前对象是视图，数据库里没有主键。此属性仅为满足 Doctrine 对实体主键的要求，" . PHP_EOL
+            . "     * 避免加载时报 \"No identifier/primary key specified\" 而中断，" . PHP_EOL
+            . "     * 不参与任何业务逻辑，不要用它做唯一标识或关联。" . PHP_EOL
+            . "     */" . PHP_EOL;
+    }
 
     abstract public function makeProperties();
 
@@ -198,7 +225,7 @@ use App\Repository\\{$entityName}Repository;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\Mapping as ORM;
 
-#[ORM\Table(name: '{$this->tableName}'{$this->schemaStr})]{$indexes}
+#[ORM\Table(name: {$this->export($this->tableName)}{$this->schemaStr})]{$indexes}
 #[ORM\Entity(repositoryClass: {$entityName}Repository::class)]
 class {$entityName}
 {
@@ -208,13 +235,64 @@ class {$entityName}
 }
 
 EOF;
-        file_put_contents($filePath.".tmp", $content);
-        rename($filePath.".tmp", $filePath);
+        $tmpPath = $filePath . '.tmp';
+        if (false === file_put_contents($tmpPath, $content)) {
+            throw new \RuntimeException("Unable to write file: {$tmpPath}");
+        }
+        if (!rename($tmpPath, $filePath)) {
+            // Windows 上目标文件已存在时 rename 可能失败，退化为先删除再替换
+            @unlink($filePath);
+            if (!rename($tmpPath, $filePath)) {
+                @unlink($tmpPath);
+                throw new \RuntimeException("Unable to replace file: {$filePath}");
+            }
+        }
     }
 
     public function upperName(string $name): string
     {
         return str_replace("_", "", ucwords(strtolower($name), '_'));
+    }
+
+    /**
+     * 把库里的元数据（表名、列名、注释、默认值等）输出成 PHP 字面量。
+     * 这些值里可能包含引号、反斜杠或 $，直接拼字符串会生成语法错误的源码。
+     */
+    protected function export(mixed $value): string
+    {
+        return var_export($value, true);
+    }
+
+    /**
+     * 把驱动返回的默认值还原成纯值：解开 SQL 字面量引号，去掉 PG 的 ::type 转换后缀。
+     */
+    protected function normalizeDefault(mixed $value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        $value = trim((string) $value);
+        if ($value === '') {
+            return $value;
+        }
+
+        if (preg_match("/^'(.*)'::.*$/s", $value, $match)) {
+            return str_replace("''", "'", $match[1]);
+        }
+
+        if (preg_match('/^"(.*)"::.*$/s', $value, $match)) {
+            return str_replace('""', '"', $match[1]);
+        }
+
+        $quote = $value[0];
+        if (($quote === "'" || $quote === '"') && substr($value, -1) === $quote) {
+            $inner = substr($value, 1, -1);
+
+            return $quote === "'" ? str_replace("''", "'", $inner) : str_replace('""', '"', $inner);
+        }
+
+        return preg_replace('/::[a-zA-Z_ ]+$/', '', $value);
     }
 
     public function upper(string $name): string
